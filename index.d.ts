@@ -50,7 +50,11 @@ export declare enum ParticipantConnectionState {
 	Connected = 2,
 	/** Connection was lost and is being re-established */
 	Reconnecting = 3,
-	/** Connection has been terminated */
+	/**
+	 * Recovery gave up in this join (`recoveryTimeoutMs`, 60 s without signaling, or the server refused it): the
+	 * connection is closed. The participant stays Disconnected until the join ends, they leave or they join again, which
+	 * moves them to Idle. A new connection to them in the same join can carry media while they are still Disconnected.
+	 */
 	Disconnected = 4
 }
 /**
@@ -82,6 +86,20 @@ export declare enum CallState {
 	Connected = "connected",
 	/** Call has ended */
 	Closed = "closed"
+}
+/**
+ * Why a call was Closed, as on Android. A new call left before its JOIN was sent closes with no reason. `NoAnswer` is
+ * reserved: the Web SDK doesn't report it yet
+ */
+export declare enum CloseReasonType {
+	/** The server closed the call (CLOSE, with its reason as the message), or no longer has it */
+	Ended = "ended",
+	/** No one answered */
+	NoAnswer = "noAnswer",
+	/** The server didn't reply in time, for example to the JOIN */
+	ConnectionTimeout = "connectionTimeout",
+	/** Joining the call failed */
+	Failure = "failure"
 }
 /**
  * Defines how media is routed in a call.
@@ -268,6 +286,18 @@ export interface JoinCallOptions {
 	/** Optional array of video tracks to use. If not provided, camera will be requested. */
 	localVideoTracks?: MediaStreamTrack[];
 }
+/**
+ * Options for `call.startScreenShare()`.
+ */
+export interface ScreenShareOptions {
+	/**
+	 * Whether to ask the browser for the shared screen's audio too, as the Android SDK's `shareDeviceAudio`. Default
+	 * true. When the browser gives it (Chrome-based browsers, if the user keeps the picker's audio option on), it is
+	 * mixed into the outgoing microphone audio, so mute and hold silence both (MEDIA-6). Without it the share is
+	 * video-only.
+	 */
+	shareDeviceAudio?: boolean;
+}
 interface SignalCallSettings {
 	broadcastOptions?: {
 		enabled: boolean;
@@ -296,6 +326,11 @@ interface IParticipantMediaState {
 interface IParticipantPermissions {
 	canPublishAudio: boolean;
 	canPublishVideo: boolean;
+}
+/** Why a call was Closed: its kind, and a message when there is one (a server CLOSE's reason, an error) */
+export interface CloseReason {
+	type: CloseReasonType;
+	message?: string;
 }
 interface ICallPermissions {
 	allowPublishAudio: boolean;
@@ -500,7 +535,7 @@ export declare class Participant {
 	/** What this participant is allowed to publish */
 	permissions?: IParticipantPermissions;
 }
-interface ActiveSpeakerInfo {
+export interface ActiveSpeakerInfo {
 	participant: Participant;
 	audioLevel: number;
 	smoothedAudioLevel: number;
@@ -519,7 +554,8 @@ declare class TypedEventEmitter<EventMap extends Record<string, any>> {
 	 */
 	on<K extends keyof EventMap>(event: K, handler: EventHandler<EventMap[K]>): Unsubscribe;
 	/**
-	 * Emit an event to all registered listeners.
+	 * Emit an event to all registered listeners. Delivered before this returns, unless another event is being
+	 * delivered: then it is delivered right after that one has reached every listener.
 	 * @param event - The event name to emit
 	 * @param data - The data to pass to all listeners
 	 */
@@ -563,32 +599,50 @@ export interface CallEventMap {
 		status: LocalAudioCaptureStatus;
 		error?: Error;
 	};
-	/** Fired when an audio track is added for a participant */
+	/**
+	 * Fired for each audio track a participant gets, the local participant included (APP-4). `track` is always the
+	 * track added. A track replacing another fires audioTrackRemoved for the old one first.
+	 */
 	audioTrackAdded: {
 		call: Call;
 		participant: Participant;
 		track: MediaStreamTrack;
 	};
-	/** Fired when an audio track is removed for a participant */
+	/**
+	 * Fired for each audio track a participant loses, with the track removed (APP-4): it ended, another replaced it, the
+	 * participant left, recovery gave up on their connection, or the call ended for this device (every participant's
+	 * tracks, the local participant's included; these come after callStateChanged).
+	 */
 	audioTrackRemoved: {
 		call: Call;
 		participant: Participant;
+		track: MediaStreamTrack;
 	};
-	/** Fired when a video track is added for a participant */
+	/**
+	 * Fired for each video track a participant gets, the local participant included (APP-4). `track` is always the
+	 * track added. A track replacing another fires videoTrackRemoved for the old one first.
+	 */
 	videoTrackAdded: {
 		call: Call;
 		participant: Participant;
 		track: MediaStreamTrack;
 	};
-	/** Fired when a video track is removed for a participant */
+	/**
+	 * Fired for each video track a participant loses, with the track removed (APP-4): it ended, another replaced it, the
+	 * participant left, recovery gave up on their connection, or the call ended for this device (every participant's
+	 * tracks, the local participant's included; these come after callStateChanged).
+	 */
 	videoTrackRemoved: {
 		call: Call;
 		participant: Participant;
+		track: MediaStreamTrack;
 	};
 	/** Fired when the call state changes (Idle, Connecting, Connected, Closed) */
 	callStateChanged: {
 		call: Call;
 		state: CallState;
+		/** Why the call was Closed, when it was (none for a new call left before its JOIN was sent); also `call.closeReason` */
+		reason?: CloseReason;
 	};
 	/** Fired when a participant's state changes (Idle, Ringing, Joined, Left, etc.) */
 	participantStateChanged: {
@@ -608,6 +662,11 @@ export interface CallEventMap {
 		call: Call;
 		participant: Participant;
 		event: ParticipantEvent;
+		/**
+		 * The user ID of who made the change: the participant itself (its own mute, camera, screen share or hold, the
+		 * local user's included), or the owner for a host control. Missing or empty when the server's copy of the state
+		 * doesn't say, such as a participant's state when the call is first learned or after a sync.
+		 */
 		changedBy?: string;
 	};
 	/** Fired when participants are added to the call */
@@ -672,6 +731,13 @@ export interface CallClientEventMap {
 	ongoingCallsUpdated: {
 		calls: Call[];
 	};
+	/**
+	 * Fired when the active call changes: a call was joined or unheld and became active (the client's other ongoing
+	 * calls are put on hold), or the active call was held or ended, leaving `call` null.
+	 */
+	activeCallChanged: {
+		call: Call | null;
+	};
 }
 /**
  * Represents an active call session.
@@ -702,19 +768,18 @@ export declare class Call extends TypedEventEmitter<CallEventMap> {
 	sessionId: string;
 	/** Current media routing mode (P2P, SFU, or S2W) */
 	mediaFlow: MediaFlow;
-	/** List of all participants in the call, including remote participants */
-	participants: Participant[];
-	/** The local user's participant object */
-	localParticipant: Participant;
+	/** All participants in the call, the local one included. Read-only: the SDK keeps it up to date. */
+	get participants(): readonly Participant[];
+	/** The local user's participant */
+	get localParticipant(): Participant;
 	/** User ID of the call creator/initiator */
 	createdBy: string;
 	/** Optional metadata associated with the call */
 	metadata?: CallMetadata;
 	/** Current state of the call (Idle, Connecting, Connected, Closed) */
-	state: CallState;
-	private _localAudioCaptureStatus;
-	/** Whether video is currently enabled for the local participant */
-	videoEnabled: boolean;
+	get state(): CallState;
+	/** Whether the local participant's camera is on. Read-only: use `enableVideo()`. */
+	get videoEnabled(): boolean;
 	/** Whether the call was silenced (no ringtone) when initiated */
 	isCallSilenced: boolean;
 	/** Whether this is a video call */
@@ -723,48 +788,63 @@ export declare class Call extends TypedEventEmitter<CallEventMap> {
 	callType?: string;
 	/** Scheduling and broadcast settings for this call */
 	settings?: CallSettings;
-	/** Current call-level audio/video permissions set by the owner */
-	permissions?: ICallPermissions;
+	/** Current call-level audio/video permissions set by the owner. Read-only: use `updateCallPermissions()`. */
+	get permissions(): ICallPermissions | undefined;
 	/** Whether to force TURN relay (RELAY transport policy) for P2P calls */
 	useMediaProxy: boolean;
 	/** Current list of active speakers in the call */
 	get activeSpeakers(): ActiveSpeakerInfo[];
-	set activeSpeakers(speakers: ActiveSpeakerInfo[]);
+	/** Why the call was Closed, once it is: a server CLOSE, a join that failed or timed out. Undefined until then, and
+	 * for a new call left before its JOIN was sent, which closes with no reason; a call left after that returns to Idle
+	 * and has none. Read-only: the SDK sets it. */
+	get closeReason(): CloseReason | undefined;
 	/**
-	 * Add new participants to the call.
-	 * The participants will receive an invitation to join.
+	 * Invite users to the call. They are listed as Idle participants once the server accepts the invitation.
 	 *
-	 * @param ids - Array of user IDs to invite to the call
+	 * @param ids - User IDs to invite
+	 * @param errorCallback - Optional callback, called once if the invitation fails
+	 * @returns A promise of the server's reply: `{ success: true }`, or the error (a state error, or a 4006 for an empty
+	 * `ids`, at once). Made before the call has a session, the invitation is sent after the JOIN reply; it fails if the
+	 * join ends first.
 	 *
 	 * @example
 	 * ```typescript
-	 * // Add multiple users to an ongoing call
-	 * await call.addParticipants(['user3', 'user4']);
+	 * const result = await call.addParticipants(['user3', 'user4'])
+	 * if (result.error) console.warn(result.error.message)
 	 * ```
 	 */
-	addParticipants(ids: string[]): CallClientResult<boolean>;
+	addParticipants(ids: string[], errorCallback?: (result: CallClientResult<boolean>) => void): Promise<CallClientResult<boolean>>;
 	/**
 	 * Join this call with the given options.
 	 * The call must have been previously prepared via `callClient.prepareCall()`
 	 * or received via the `invitedToCall` event.
 	 *
+	 * The call state becomes Connecting at once, with its event. The returned promise resolves exactly once with the
+	 * join's outcome (CMD-1, as the Android SDK's `join()`):
+	 * - with this call, once the server's JOIN reply makes it Connected;
+	 * - with the error at once on a wrong state (a closed call; no JOIN is sent);
+	 * - with the server's error when it refuses the JOIN (after a kick, a NotAllowed 4003 until a new invite), or with
+	 *   the error when its reply can't be applied; the call closes;
+	 * - with a Timeout error when there is no reply within `joinTimeoutMs` of the call, microphone capture included,
+	 *   even while signaling is offline (CALL-7);
+	 * - with an error (4006) when the join ends first: the call is left, closed, or this device is kicked or not
+	 *   answered, also while the microphone is still being captured.
+	 * On a call already Connecting or Connected it resolves with the call at once, and sends no second JOIN, as on
+	 * Android. A microphone that can't be captured doesn't stop the join: `localAudioCaptureStatus` becomes `failed`.
+	 *
 	 * @param options - Join options (audio settings, media proxy, local tracks)
-	 * @param createOptions - Optional create options to create-and-join in one step
-	 * @param errorCallback - Optional callback invoked if the server rejects the JOIN signal
-	 * @returns A `CallClientResult` containing this Call object on success
+	 * @param errorCallback - Optional callback, called once with `{ error }` for each failure the promise resolves with
+	 * @returns A promise of a `CallClientResult`: this Call once it is Connected (at once if it is already Connecting or
+	 * Connected), or the error
 	 *
 	 * @example
 	 * ```typescript
-	 * const result = callClient.prepareCall('call-123', MediaFlow.P2P);
-	 * if (result.success && result.data) {
-	 *   result.data.join(
-	 *     { audioSettings: { publishAudio: true }, videoSettings: { publishVideo: false } },
-	 *     { participantIds: ['user2'] }
-	 *   );
-	 * }
+	 * const call = callClient.prepareCall('call-123', { mediaFlow: MediaFlow.P2P, participantIds: ['user2'] }).data!;
+	 * const result = await call.join({ audioSettings: { publishAudio: true }, videoSettings: { publishVideo: false } });
+	 * if (!result.success) console.error('Join failed', result.error);
 	 * ```
 	 */
-	join(options: JoinCallOptions, errorCallback?: (result: CallClientResult<Call>) => void): CallClientResult<Call>;
+	join(options: JoinCallOptions, errorCallback?: (result: CallClientResult<Call>) => void): Promise<CallClientResult<Call>>;
 	/**
 	 * Reject this incoming call.
 	 * Use this when the user declines to answer a call.
@@ -811,10 +891,22 @@ export declare class Call extends TypedEventEmitter<CallEventMap> {
 	 * ```
 	 */
 	create(): Promise<CallClientResult<Call>>;
-	kickParticipants(ids: string[]): CallClientResult<boolean>;
+	/**
+	 * Remove users from the call (owner only). All devices of each user are kicked.
+	 *
+	 * @param ids - User IDs to kick
+	 * @param errorCallback - Optional callback, called once if the kick fails
+	 * @returns A promise of the server's reply. KICK is sent once: while signaling is offline, or if sending fails, the
+	 * error comes back at once. A call with no session yet refuses it at once (4006).
+	 */
+	kickParticipants(ids: string[], errorCallback?: (result: CallClientResult<boolean>) => void): Promise<CallClientResult<boolean>>;
 	/**
 	 * Switch the call from P2P (peer-to-peer) to SFU (Selective Forwarding Unit) mode.
 	 * Use this when adding more participants to a P2P call or when you need server-side media routing.
+	 *
+	 * @param errorCallback - Optional callback, called once if the switch fails
+	 * @returns A promise of the server's reply; the switch starts when it is Success. Made before the call has a session,
+	 * it is sent after the JOIN reply; it fails if the join ends first.
 	 *
 	 * @example
 	 * ```typescript
@@ -839,15 +931,25 @@ export declare class Call extends TypedEventEmitter<CallEventMap> {
 	 * ```
 	 */
 	mute(mute: boolean, errorCallback?: (result: CallClientResult<boolean>) => void): CallClientResult<boolean>;
-	muteAllRemoteParticipants(errorCallback?: (result: CallClientResult<boolean>) => void): CallClientResult<boolean>;
-	disableAllRemoteParticipantsVideo(errorCallback?: (result: CallClientResult<boolean>) => void): CallClientResult<boolean>;
-	updateParticipantPermissions(id: string, permissions: IParticipantPermissions, errorCallback?: (result: CallClientResult<boolean>) => void): CallClientResult<boolean>;
-	muteRemoteParticipant(id: string, errorCallback?: (result: CallClientResult<boolean>) => void): CallClientResult<boolean>;
-	disableRemoteParticipantVideo(id: string, errorCallback?: (result: CallClientResult<boolean>) => void): CallClientResult<boolean>;
-	updateCallPermissions(permissions: ICallPermissions, errorCallback?: (result: CallClientResult<boolean>) => void): CallClientResult<boolean>;
+	/** Turns off every remote participant's microphone except the owner's (owner only). Resolves with the reply. */
+	muteAllRemoteParticipants(errorCallback?: (result: CallClientResult<boolean>) => void): Promise<CallClientResult<boolean>>;
+	/** Turns off every remote participant's camera except the owner's (owner only). Resolves with the reply. */
+	disableAllRemoteParticipantsVideo(errorCallback?: (result: CallClientResult<boolean>) => void): Promise<CallClientResult<boolean>>;
+	/** Sets what one user may publish (owner only). Resolves with the reply. */
+	updateParticipantPermissions(id: string, permissions: IParticipantPermissions, errorCallback?: (result: CallClientResult<boolean>) => void): Promise<CallClientResult<boolean>>;
+	/** Turns off one user's microphone (owner only). Resolves with the reply. */
+	muteRemoteParticipant(id: string, errorCallback?: (result: CallClientResult<boolean>) => void): Promise<CallClientResult<boolean>>;
+	/** Turns off one user's camera (owner only). Resolves with the reply. */
+	disableRemoteParticipantVideo(id: string, errorCallback?: (result: CallClientResult<boolean>) => void): Promise<CallClientResult<boolean>>;
+	/** Sets what everyone except the owner may publish (owner only). Resolves with the reply. */
+	updateCallPermissions(permissions: ICallPermissions, errorCallback?: (result: CallClientResult<boolean>) => void): Promise<CallClientResult<boolean>>;
 	/**
 	 * Put the call on hold or resume it.
-	 * When on hold, audio/video is paused but the call remains active.
+	 * While on hold the microphone is off and remote audio is silent, but the call stays connected and the camera
+	 * keeps running. Resuming turns the microphone back on unless the call is muted.
+	 *
+	 * Resuming makes this the client's active call (`SceytCallClient.activeCall`) and puts the client's other ongoing
+	 * calls on hold; holding the active call leaves no call active.
 	 *
 	 * @param hold - `true` to put on hold, `false` to resume
 	 *
@@ -862,42 +964,38 @@ export declare class Call extends TypedEventEmitter<CallEventMap> {
 	 */
 	hold(hold: boolean): CallClientResult<boolean>;
 	/**
-	 * Get the local audio tracks being sent in this call.
-	 * @returns Array of MediaStreamTrack objects for audio
+	 * Sends keypad tones (DTMF) as RTP telephone-event on the call's audio, e.g. to a phone menu in an S2W call.
+	 * They go on every audio sender whose connection negotiated telephone-event: in an S2W call the SIP side's.
+	 * P2P and SFU calls don't offer telephone-event, so there it normally fails with 4003. Plays no local keypad sound.
+	 *
+	 * @param tones - Tones to send: `0`-`9`, `A`-`D`, `*`, `#`, and `,` for a 2 second pause. `a`-`d` are sent as
+	 * `A`-`D`.
+	 * @param durationMs - How long each tone lasts, 40 to 6000 ms (default 100)
+	 * @param interToneGapMs - The gap between tones, 30 to 6000 ms (default 70)
+	 * @returns `{ success: true }` once at least one audio sender took the tones. Otherwise `{ success: false, error }`:
+	 * a 4006 `BadRequest` for invalid arguments or when the call isn't `connected`, and a 4003 `NotAllowed` when no
+	 * audio sender can send DTMF (telephone-event wasn't negotiated) or every one refused the tones.
+	 *
+	 * @example
+	 * ```typescript
+	 * const result = call.sendDtmf('1')
+	 * if (!result.success) console.warn(result.error)
+	 * ```
 	 */
-	get localAudioTracks(): MediaStreamTrack[];
+	sendDtmf(tones: string, durationMs?: number, interToneGapMs?: number): CallClientResult<boolean>;
+	/** The local microphone tracks this call sends. Read-only: the SDK captures them. */
+	get localAudioTracks(): readonly MediaStreamTrack[];
 	/** Current health of the local microphone capture and publishing sender. */
 	get localAudioCaptureStatus(): LocalAudioCaptureStatus;
 	/** Retry capture and publishing after a local microphone failure. */
 	retryLocalAudio(): Promise<CallClientResult<boolean>>;
-	/**
-	 * Get the local video tracks being sent in this call.
-	 * @returns Array of MediaStreamTrack objects for video
-	 */
-	get localVideoTracks(): MediaStreamTrack[];
-	/**
-	 * Set the muted state. Use `mute()` method instead to also notify other participants.
-	 */
-	set muted(muted: boolean);
-	/**
-	 * Whether the local participant's microphone is muted.
-	 */
+	/** The local camera or screen tracks this call sends. Read-only: use `enableVideo()` or screen sharing. */
+	get localVideoTracks(): readonly MediaStreamTrack[];
+	/** Whether the local participant's microphone is muted. Read-only: use `mute()`. */
 	get muted(): boolean;
-	/**
-	 * Set the screen-sharing state directly. Use `startScreenShare()` or `stopScreenShare()` instead to also notify other participants.
-	 */
-	set screenSharing(value: boolean);
-	/**
-	 * Whether the local participant is currently sharing their screen.
-	 */
+	/** Whether the local participant is sharing their screen. Read-only: use `startScreenShare()` or `stopScreenShare()`. */
 	get screenSharing(): boolean;
-	/**
-	 * Set the hold state. Use `hold()` method instead to also notify other participants.
-	 */
-	set onHold(onHold: boolean);
-	/**
-	 * Whether the call is currently on hold.
-	 */
+	/** Whether the call is on hold. Read-only: use `hold()`. */
 	get onHold(): boolean;
 	/**
 	 * Enable or disable video for the local participant.
@@ -919,14 +1017,26 @@ export declare class Call extends TypedEventEmitter<CallEventMap> {
 	 * Start sharing your screen with other participants.
 	 * This will prompt the user to select a screen, window, or tab to share.
 	 *
+	 * By default the browser is also asked for the shared screen's audio (`options.shareDeviceAudio`, as on Android).
+	 * When it gives it (Chrome-based browsers, if the user keeps the picker's audio option on), it is mixed into the
+	 * microphone audio the call sends, so `mute()` and `hold()` silence both; stopping the share sends the microphone
+	 * alone again. Otherwise the share is video-only (MEDIA-6).
+	 *
+	 * @param errorCallback - Called if the share fails
+	 * @param options - `shareDeviceAudio: false` asks for the screen only
+	 *
 	 * @example
 	 * ```typescript
 	 * await call.startScreenShare();
+	 * await call.startScreenShare(undefined, { shareDeviceAudio: false }); // video only
 	 * ```
 	 */
-	startScreenShare(errorCallback?: (result: CallClientResult<boolean>) => void): Promise<CallClientResult<boolean>>;
+	startScreenShare(errorCallback?: (result: CallClientResult<boolean>) => void, options?: ScreenShareOptions): Promise<CallClientResult<boolean>>;
 	/**
-	 * Stop sharing your screen.
+	 * Stop sharing your screen. The camera comes back on if it was on before the share; if it can't, the local
+	 * participant's video is reported off and `errorCallback` gets the error. Stopping a share that is still waiting for
+	 * the screen picker cancels it. The SDK also stops the share itself when another participant starts sharing
+	 * (one presenter at a time); calling this afterwards does nothing.
 	 *
 	 * @example
 	 * ```typescript
@@ -1035,6 +1145,8 @@ export declare class Call extends TypedEventEmitter<CallEventMap> {
 	/**
 	 * Send a ringing signal to indicate that the call is being answered.
 	 * Use this when receiving an incoming call to notify the caller that you're about to answer.
+	 * RINGING is sent once for each invitation: calling it again returns success and sends nothing, until a new
+	 * invitation arrives or the server refuses the RINGING.
 	 *
 	 * @example
 	 * ```typescript
@@ -1047,20 +1159,6 @@ export declare class Call extends TypedEventEmitter<CallEventMap> {
 	 */
 	sendRinging(errorCallback?: (error: CallClientResult<boolean>) => void): CallClientResult<boolean>;
 }
-declare const colors: {
-	green: string;
-	blue: string;
-	"light-green": string;
-	"light-blue": string;
-	yellow: string;
-	magenta: string;
-	cyan: string;
-	reset: string;
-	orange: string;
-	red: string;
-	white: string;
-};
-export type ColorOption = keyof typeof colors;
 export interface LogEntry {
 	level: "warn" | "error" | "info" | "debug" | "trace";
 	message: string;
@@ -1069,31 +1167,6 @@ export interface LogEntry {
 	color?: string;
 	time?: string;
 }
-type LogListener = (logEntry: LogEntry) => void;
-export declare const addLogListener: (listener: LogListener) => void;
-export declare const removeLogListener: (listener: LogListener) => void;
-export declare const createLogger: (prefix: string, defaultColor?: ColorOption) => {
-	trace: (message: string, logOptions?: {
-		color?: ColorOption;
-		time?: string;
-	}) => void;
-	debug: (message: string, logOptions?: {
-		color?: ColorOption;
-		time?: string;
-	}) => void;
-	info: (message: string, logOptions?: {
-		color?: ColorOption;
-		time?: string;
-	}) => void;
-	warn: (message: string, logOptions?: {
-		color?: ColorOption;
-		time?: string;
-	}) => void;
-	error: (message: string, logOptions?: {
-		color?: ColorOption;
-		time?: string;
-	}) => void;
-};
 declare class QueryBuilder {
 	count: number;
 }
@@ -1111,7 +1184,6 @@ declare class RecentCallQueryBuilder extends QueryBuilder {
 	participantCount: number;
 	event: CDRRequestEvent;
 	direction: CDRRequestDirection;
-	chatClient: any;
 	sessionIdList?: Long$1[];
 	callTypes?: string[];
 	setSessionIdList: (sessionIdList: Long$1[]) => this;
@@ -1123,6 +1195,40 @@ declare class RecentCallQueryBuilder extends QueryBuilder {
 	setDirection: (direction: CDRRequestDirection) => this;
 	setCallTypes: (callTypes: string[]) => this;
 	build: () => RecentCallQuery;
+}
+/**
+ * Settings for a `SceytCallClient`. Pass the ones to change as the client's second argument; the others keep their
+ * defaults, which are the same on the Android, iOS and Web SDKs.
+ *
+ * @example
+ * ```typescript
+ * const callClient = new SceytCallClient(chatClient, { maxVideoBitrateBps: 1_000_000, joinTimeoutMs: 30_000 })
+ * ```
+ */
+export interface CallClientConfig {
+	/** The most the camera video may use, in bits per second. Default 600 000 (600 kbps). */
+	maxVideoBitrateBps: number;
+	/** The most a screen share may use, in bits per second. Default 750 000 (750 kbps). */
+	maxScreenShareBitrateBps: number;
+	/** The camera's highest frame rate. Default 20. */
+	cameraFps: number;
+	/** The screen share's highest frame rate. Default 20. */
+	screenShareFps: number;
+	/**
+	 * How long `join()` waits for the server's reply before it gives up, ends the call and reports a timeout error
+	 * to its `errorCallback`; `null` waits as long as it takes. Default 60 000 (60 seconds).
+	 */
+	joinTimeoutMs: number | null;
+	/** How many times a signal that failed with an error worth retrying is sent again. Default 10. */
+	signalMaxRetries: number;
+	/** How long to wait between attempts to recover a dropped media connection. Default 4 000 (4 seconds). */
+	recoveryRetryDelayMs: number;
+	/**
+	 * How long to keep trying to recover a dropped media connection before giving up and marking the participant
+	 * disconnected; `null` keeps trying while the user is in the call (the server still takes a device out of the call
+	 * once it has been offline or without media for long enough). Default `null`.
+	 */
+	recoveryTimeoutMs: number | null;
 }
 /**
  * Main entry point for the Sceyt Call SDK.
@@ -1142,7 +1248,7 @@ declare class RecentCallQueryBuilder extends QueryBuilder {
  * });
  *
  * // Start a new call
- * const result = callClient.prepareCall('my-call-id');
+ * const result = callClient.prepareCall('my-call-id', { participantIds: ['user1', 'user2'] });
  *
  * if (result.success && result.data) {
  *   const call = result.data;
@@ -1150,11 +1256,9 @@ declare class RecentCallQueryBuilder extends QueryBuilder {
  *   call.on('callStateChanged', ({ state }) => {
  *     console.log(`Call state: ${state}`);
  *   });
- *   // Join when ready
- *   call.join(
- *     { audioSettings: { publishAudio: true }, videoSettings: { publishVideo: true } },
- *     { participantIds: ['user1', 'user2'] }
- *   );
+ *   // Join when ready: resolves once the server replies to the JOIN
+ *   const joined = await call.join({ audioSettings: { publishAudio: true }, videoSettings: { publishVideo: true } });
+ *   if (!joined.success) console.error('Join failed', joined.error);
  * }
  * ```
  */
@@ -1163,28 +1267,42 @@ export declare class SceytCallClient extends TypedEventEmitter<CallClientEventMa
 	 * Create a new SceytCallClient instance.
 	 *
 	 * @param chatClient - The Sceyt Chat client instance to use for signaling
+	 * @param config - Settings to change from their defaults: video bitrates and frame rates, the JOIN timeout, signal
+	 * retries and media recovery (see `CallClientConfig`)
 	 *
 	 * @example
 	 * ```typescript
 	 * const callClient = new SceytCallClient(chatClient);
+	 * const tunedClient = new SceytCallClient(chatClient, { maxVideoBitrateBps: 1_000_000 });
 	 * ```
 	 */
-	constructor(chatClient: any);
+	constructor(chatClient: any, config?: Partial<CallClientConfig>);
 	/**
-	 * Get all currently active calls.
-	 * Returns an array of Call objects representing ongoing calls.
+	 * The calls in progress: started, joined, or ringing for the user, and not yet left.
+	 * Returns an array of Call objects.
 	 *
 	 * @example
 	 * ```typescript
-	 * const calls = callClient.activeCalls;
+	 * const calls = callClient.ongoingCalls;
 	 * console.log(`Currently in ${calls.length} call(s)`);
 	 * ```
 	 */
-	get activeCalls(): Call[];
+	get ongoingCalls(): Call[];
+	/**
+	 * The call the user is talking in, or null. Joining a call, or unholding it with `call.hold(false)`, makes it the
+	 * active call and puts the other ongoing calls on hold; holding or ending the active call leaves none active. The
+	 * held calls stay on hold until the app unholds one. `activeCallChanged` reports each change.
+	 *
+	 * @example
+	 * ```typescript
+	 * callClient.on('activeCallChanged', ({ call }) => showCallScreen(call))
+	 * ```
+	 */
+	get activeCall(): Call | null;
 	/**
 	 * Prepare a new call without joining it.
-	 * Creates a Call object and registers it in `activeCalls`,
-	 * but does not send any signaling or start media connections.
+	 * Creates a Call object, but doesn't list it in `ongoingCalls` yet: `call.create()` or `call.join()` does.
+	 * It sends no signaling and starts no media connections. Preparing a call that is already ongoing returns it.
 	 * Call `call.create(options)` or `call.join(options)` when ready.
 	 *
 	 * @param callId - Unique identifier for the call
@@ -1204,7 +1322,8 @@ export declare class SceytCallClient extends TypedEventEmitter<CallClientEventMa
 	prepareCall(callId: string, createOptions?: CreateCallOptions): CallClientResult<Call>;
 	/**
 	 * Get a call by its ID. Returns the local active call if found,
-	 * otherwise fetches it from the server.
+	 * otherwise fetches it from the server, and lists it in `ongoingCalls` (an `ongoingCallsUpdated` event follows).
+	 * Every later lookup of that ID returns the same Call object.
 	 *
 	 * @param callId - The unique identifier of the call
 	 * @returns A promise resolving to the Call object
