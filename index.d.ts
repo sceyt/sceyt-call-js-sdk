@@ -1101,6 +1101,28 @@ export declare class Call extends TypedEventEmitter<CallEventMap> {
 	 */
 	selectAudioDevice(deviceId: string): Promise<CallClientResult<boolean>>;
 	/**
+	 * Adds one of the app's own log lines to this call's diagnostics, as Android's `Call.log`. The line goes to the
+	 * client's `onLog` listeners, tagged `tag`, and, while the call is being joined or is joined, with the call's
+	 * diagnostics to the server: under the module `App`, sharing each 5 s window's limits with the SDK's own lines
+	 * (256 lines; 96 KiB in the first window, then 32 KiB; each text cut to 1 KiB). Outside a join, or with
+	 * `analytics.enabled` or `analytics.logsEnabled` off, it is only logged locally.
+	 *
+	 * @param level - The line's level
+	 * @param tag - The app component that writes it, e.g. `'CallScreen'`
+	 * @param message - The line's text
+	 * @param error - An error to add to the line: its name and message, or any other value as JSON (as text if it can't be
+	 * JSON, e.g. a circular object)
+	 *
+	 * Never throws: logging must not interrupt the app, as on Android. A level other than the four logs at `info`.
+	 *
+	 * @example
+	 * ```typescript
+	 * call.log('info', 'CallScreen', 'Mute clicked')
+	 * call.log('error', 'CallViewModel', 'Failed to update the UI', error)
+	 * ```
+	 */
+	log(level: "debug" | "info" | "warn" | "error", tag: string, message: string, error?: unknown): void;
+	/**
 	 * Get WebRTC statistics for all participants in the call.
 	 * Useful for monitoring call quality and debugging connection issues.
 	 *
@@ -1197,6 +1219,30 @@ declare class RecentCallQueryBuilder extends QueryBuilder {
 	build: () => RecentCallQuery;
 }
 /**
+ * Whether the client collects call analytics and sends them to the server: each join attempt's WebRTC stats
+ * (telemetry) and, once the SDK sends them, its call events and the SDK's log lines (diagnostics). Both are on by
+ * default, as on Android. Also the app's version, which the telemetry carries.
+ */
+export interface CallAnalyticsConfig {
+	/**
+	 * Collect and send call analytics. `false` sends no telemetry, and no diagnostics once the SDK sends them.
+	 * Default `true`.
+	 */
+	enabled: boolean;
+	/**
+	 * Include the SDK's log lines in the diagnostics, once the SDK sends them; `false` will keep the stats and call
+	 * events but send no log lines. Default `true`.
+	 */
+	logsEnabled: boolean;
+	/**
+	 * The version of the app embedding the SDK, as the app names it (any text, e.g. `'2.4.1'` or `'2.4.1 (305)'`). Each
+	 * join attempt's first telemetry batch carries it in its client context, as the Android SDK sends its app's. A
+	 * browser can't tell the SDK the app's version, so the app gives it here. Unset or empty, the context leaves it
+	 * out. Default unset.
+	 */
+	appVersion?: string;
+}
+/**
  * Settings for a `SceytCallClient`. Pass the ones to change as the client's second argument; the others keep their
  * defaults, which are the same on the Android, iOS and Web SDKs.
  *
@@ -1229,6 +1275,13 @@ export interface CallClientConfig {
 	 * once it has been offline or without media for long enough). Default `null`.
 	 */
 	recoveryTimeoutMs: number | null;
+	/**
+	 * Call analytics: whether the client sends telemetry and diagnostics, whether the diagnostics include the SDK's log
+	 * lines, and the app's version the telemetry carries. Read when the client is created, for that client. TypeScript
+	 * callers pass `enabled` and `logsEnabled`; a JavaScript caller may pass one, and the other keeps its default.
+	 * Default `{ enabled: true, logsEnabled: true }`.
+	 */
+	analytics: CallAnalyticsConfig;
 }
 /**
  * Main entry point for the Sceyt Call SDK.
@@ -1268,7 +1321,7 @@ export declare class SceytCallClient extends TypedEventEmitter<CallClientEventMa
 	 *
 	 * @param chatClient - The Sceyt Chat client instance to use for signaling
 	 * @param config - Settings to change from their defaults: video bitrates and frame rates, the JOIN timeout, signal
-	 * retries and media recovery (see `CallClientConfig`)
+	 * retries, media recovery and call analytics (see `CallClientConfig`)
 	 *
 	 * @example
 	 * ```typescript
