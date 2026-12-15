@@ -285,6 +285,14 @@ export interface JoinCallOptions {
 	localAudioTracks?: MediaStreamTrack[];
 	/** Optional array of video tracks to use. If not provided, camera will be requested. */
 	localVideoTracks?: MediaStreamTrack[];
+	/**
+	 * Optional context for this device, such as its device and network details, sent with this join's JOIN signal
+	 * only. It is merged over the call's metadata in that signal (a key in both takes this value), and isn't kept on
+	 * the call: `call.metadata` doesn't change, and a later join sends it only if passed again.
+	 */
+	metadata?: {
+		[key: string]: string;
+	};
 }
 /**
  * Options for `call.startScreenShare()`.
