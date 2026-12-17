@@ -1115,21 +1115,26 @@ export declare class Call extends TypedEventEmitter<CallEventMap> {
 	 * (256 lines; 96 KiB in the first window, then 32 KiB; each text cut to 1 KiB). Outside a join, or with
 	 * `analytics.enabled` or `analytics.logsEnabled` off, it is only logged locally.
 	 *
+	 * As the SDK's own lines, a line is a fixed description and its values: locally `<message> name=value …`, and to the
+	 * server `{"msg": <message>, ...values}`, so lines of one kind group by their description.
+	 *
 	 * @param level - The line's level
 	 * @param tag - The app component that writes it, e.g. `'CallScreen'`
-	 * @param message - The line's text
-	 * @param error - An error to add to the line: its name and message, or any other value as JSON (as text if it can't be
-	 * JSON, e.g. a circular object)
+	 * @param message - The line's description: what happened, the same for every line of its kind, e.g. `'Mute clicked'`.
+	 * A leading `[<number>] ` is the line's code.
+	 * @param details - The line's values: a plain object, by name (`{ muted: true }`), an `Error` in it as its name and
+	 * message. Any other value (an `Error`, a string) is the line's `error`, its name and message or the value as JSON. A
+	 * value that can't be JSON (a circular object) is written as text.
 	 *
 	 * Never throws: logging must not interrupt the app, as on Android. A level other than the four logs at `info`.
 	 *
 	 * @example
 	 * ```typescript
-	 * call.log('info', 'CallScreen', 'Mute clicked')
+	 * call.log('info', 'CallScreen', 'Mute clicked', { muted: true })
 	 * call.log('error', 'CallViewModel', 'Failed to update the UI', error)
 	 * ```
 	 */
-	log(level: "debug" | "info" | "warn" | "error", tag: string, message: string, error?: unknown): void;
+	log(level: "debug" | "info" | "warn" | "error", tag: string, message: string, details?: unknown): void;
 	/**
 	 * Get WebRTC statistics for all participants in the call.
 	 * Useful for monitoring call quality and debugging connection issues.
