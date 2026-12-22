@@ -1112,8 +1112,8 @@ export declare class Call extends TypedEventEmitter<CallEventMap> {
 	 * Adds one of the app's own log lines to this call's diagnostics, as Android's `Call.log`. The line goes to the
 	 * client's `onLog` listeners, tagged `tag`, and, while the call is being joined or is joined, with the call's
 	 * diagnostics to the server: under the module `App`, sharing each 5 s window's limits with the SDK's own lines
-	 * (256 lines; 96 KiB in the first window, then 32 KiB; each text cut to 1 KiB). Outside a join, or with
-	 * `analytics.enabled` or `analytics.logsEnabled` off, it is only logged locally.
+	 * (256 lines; 96 KiB in the first window, then 32 KiB; each line's JSON cut to 14 KiB and its tag to 1 KiB). Outside
+	 * a join, or with `analytics.enabled` or `analytics.logsEnabled` off, it is only logged locally.
 	 *
 	 * As the SDK's own lines, a line is a fixed description and its values: locally `<message> name=value …`, and to the
 	 * server `{"msg": <message>, ...values}`, so lines of one kind group by their description.
